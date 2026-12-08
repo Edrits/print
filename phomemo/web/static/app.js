@@ -109,6 +109,26 @@
     if (f.id) api(`/api/files/${f.id}`, { method: "DELETE" }).catch(() => {});
   }
 
+  // Files something else saved into the Thermal Inbox folder: bring each into
+  // the queue as if it had been dropped here. The server files it away first,
+  // so a file is only ever taken once.
+  let takingInbox = false;
+  async function takeInbox(names) {
+    if (takingInbox || !names || !names.length) return;
+    takingInbox = true;
+    try {
+      for (const name of names) {
+        const path = `/api/inbox/${encodeURIComponent(name)}`;
+        const res = await fetch(path);
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        await api(path, { method: "DELETE" });
+        await addFiles([new File([blob], name)]);
+      }
+    } catch { /* the next poll tries again */ }
+    takingInbox = false;
+  }
+
   let polling = null;
   async function poll() {
     clearTimeout(polling);
@@ -116,6 +136,7 @@
       state.status = await api("/api/status");
       state.statusError = false;
       checkInstance(state.status.instance);
+      takeInbox(state.status.inbox);
     } catch { state.statusError = true; }
     draw();
     const printing = state.status && state.status.job.state === "printing";

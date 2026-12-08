@@ -61,7 +61,8 @@ def main(device: str | None = None) -> int:
         return 2
     _log_to_file()
     os.environ["PHOMEMO_FROM_APP"] = "1"   # Bluetooth errors word their fix for Thermal
-    app = web.App(device=device, from_app=True, token=secrets.token_urlsafe(32))
+    app = web.App(device=device, from_app=True, token=secrets.token_urlsafe(32),
+                  inbox=web.default_inbox())
     httpd = _bind(app)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()

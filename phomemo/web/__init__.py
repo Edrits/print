@@ -44,6 +44,14 @@ _STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset
                  ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
 _DITHERS = (None, "hybrid") + raster.DITHERS
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+INBOX_SETTLE = 1.0                       # seconds a file must sit unchanged before it's taken
+INBOX_DONE = "Loaded"                    # subfolder taken files are filed away in
+
+
+def default_inbox() -> Path:
+    """The folder other programs leave files in for the print screen to pick
+    up. PHOMEMO_INBOX moves it."""
+    return Path(os.environ.get("PHOMEMO_INBOX") or Path.home() / "Thermal Inbox")
 
 
 @dataclass
@@ -96,8 +104,18 @@ class Job:
 
 class App:
     def __init__(self, dry_run: Path | None = None, device: str | None = None,
-                 from_app: bool = False, token: str | None = None):
+                 from_app: bool = False, token: str | None = None,
+                 inbox: Path | None = None):
         self.from_app = from_app          # started by Thermal.app, not Terminal
+        # A folder the page takes files from, so something that can't reach
+        # this server (it only answers its own page) can still queue a print
+        # by saving a file. None: no inbox (tests, unless they ask for one).
+        self.inbox = inbox
+        if inbox is not None:
+            try:
+                inbox.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.inbox = None
         # Thermal.app's window: every request must carry this secret (a cookie
         # the window gets on its first load), so nothing else on the Mac can
         # use the server. None for `phomemo ui`, which a browser tab opens.
@@ -134,7 +152,53 @@ class App:
                 "now": time.time(),
                 "usb_mm_per_s": USB_MM_PER_S,
                 "ble_mm_per_s": _ble_mm_per_s(),
+                "inbox": self.inbox_files(),
                 "job": self.job.info()}
+
+    # --- inbox ---------------------------------------------------------------
+
+    def inbox_files(self) -> list[str]:
+        """Names of the files waiting in the inbox, oldest first. Only plain
+        files directly in the folder, and only once they have stopped changing,
+        so one still being written is left for the next look."""
+        if self.inbox is None:
+            return []
+        try:
+            entries = list(os.scandir(self.inbox))
+        except OSError:
+            return []
+        now, found = time.time(), []
+        for e in entries:
+            try:
+                if e.name.startswith(".") or not e.is_file(follow_symlinks=False):
+                    continue
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if 0 < st.st_size <= MAX_UPLOAD and now - st.st_mtime >= INBOX_SETTLE:
+                found.append((st.st_mtime, e.name))
+        return [name for _, name in sorted(found)]
+
+    def inbox_path(self, name: str) -> Path | None:
+        """The waiting file of that name, or None. A name is only ever matched
+        against the folder's own listing, never joined to a path as given, so
+        it can't point anywhere else."""
+        return self.inbox / name if name in self.inbox_files() else None
+
+    def inbox_done(self, name: str) -> bool:
+        """File a waiting file away in the inbox's Loaded folder, once the page
+        has it, so it is taken once and nothing is deleted."""
+        path = self.inbox_path(name)
+        if path is None:
+            return False
+        done = self.inbox / INBOX_DONE
+        done.mkdir(exist_ok=True)
+        dest = done / name
+        if dest.exists():
+            p = Path(name)
+            dest = done / f"{p.stem} {time.strftime('%Y-%m-%d %H%M%S')}{p.suffix}"
+        os.replace(path, dest)
+        return True
 
     def start_job(self, pages: list[Image.Image], density: int, copies: int,
                   media: str, via: str, files: list[str], keys: list | None = None) -> Job:
@@ -462,6 +526,11 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, IndexError):
                 return self._error(404, "no such page")
             return self._send(200, png, "image/png", cache=True)
+        if parts[:2] == ["api", "inbox"] and len(parts) == 3:
+            path = self.app.inbox_path(unquote(parts[2]))
+            if path is None:
+                return self._error(404, "no such file")
+            return self._send(200, path.read_bytes(), "application/octet-stream")
         self._error(404, "not found")
 
     def do_POST(self):
@@ -516,6 +585,10 @@ class Handler(BaseHTTPRequestHandler):
             if up:
                 up.path.unlink(missing_ok=True)
             return self._json({"ok": True})
+        if parts[:2] == ["api", "inbox"] and len(parts) == 3:
+            if self.app.inbox_done(unquote(parts[2])):
+                return self._json({"ok": True})
+            return self._error(404, "no such file")
         self._error(404, "not found")
 
     def _print(self, req: dict):
@@ -577,7 +650,7 @@ def serve(port: int = 8632, open_browser: bool = True, dry_run: Path | None = No
     """Run until Ctrl-C or SIGTERM (Thermal.app's Quit), or, with idle_exit,
     until no page has been open for that many seconds. Hidden tabs still poll
     at least once a minute, so idle_exit should be well above 60."""
-    app = App(dry_run=dry_run, device=device, from_app=from_app)
+    app = App(dry_run=dry_run, device=device, from_app=from_app, inbox=default_inbox())
     if from_app:   # Bluetooth job processes word their permission fix for Thermal
         os.environ["PHOMEMO_FROM_APP"] = "1"
     handler = type("BoundHandler", (Handler,), {"app": app})

@@ -81,6 +81,20 @@ printer. It only listens on this Mac, and only answers to `127.0.0.1` or
   next; the preview outlines the next sheet. Pages you skip mid-run are
   dropped, and a failed sheet can be tried again without reprinting the others.
 
+### Inbox folder
+
+The print screen takes any file saved into `~/Thermal Inbox` (made on first
+run) and adds it to the queue, as if you had dropped it in. Nothing prints by
+itself: the file shows up with its preview and waits for you to press Print.
+Once taken, the file is moved to `Thermal Inbox/Loaded`, so it is queued once
+and never deleted.
+
+This is how other programs hand work to Thermal without being able to talk to
+it: Thermal's window only answers its own page, but anything that can save a
+file can queue a print. A file is taken once it has sat unchanged for a
+second, and hidden files, empty files and subfolders are ignored. Set
+`PHOMEMO_INBOX` to use a different folder.
+
 ### As a Mac app: Thermal
 
 ```bash

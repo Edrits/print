@@ -55,6 +55,7 @@ Measured on hardware. Read the comments in `ble.py` and `job.py` before changing
 - **Native window:** `draw()` uses `requestAnimationFrame`, which WebKit pauses while the window is hidden. To check the window from a script, call `window.show()` first. pywebview's `evaluate_js` doesn't wait for promises, so use synchronous JS.
 - **Page rendering:** `app.js` redraws regions only when their markup changes (`region()`), so polling never steals focus. Keep that pattern.
 - **Print requests:** `/api/print` takes `files: [id | {id, pages: [index…]}]`. `/api/job/next` takes the same `files`, so pages skipped mid-run are dropped. `Job.info()` reports `next` and `printed` as `[file id, page index]` pairs for the preview highlight.
+- **Inbox folder:** `~/Thermal Inbox` (`web.default_inbox()`, `PHOMEMO_INBOX` moves it) is how anything outside the window queues a print, since the server only answers its own page. `/api/status` lists waiting files, the page fetches each one, has the server move it to `Loaded/` and then feeds it to `addFiles` like a drop. Names are only ever matched against the folder's listing (`App.inbox_path`), never joined to a path as given. `App(inbox=None)` (the default, and what tests get) has no inbox. Nothing prints without a click.
 
 ## Working on this machine
 
