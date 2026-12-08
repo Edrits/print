@@ -366,3 +366,86 @@ def test_window_secret_gates_every_request(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# --- inbox folder -------------------------------------------------------------
+
+@pytest.fixture
+def inbox_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "INBOX_SETTLE", 0)
+    inbox = tmp_path / "Thermal Inbox"
+    app = web.App(dry_run=tmp_path / "job.bin", inbox=inbox)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (web.Handler,), {"app": app}))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_port}", inbox
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_inbox_file_is_listed_fetched_and_filed_away(inbox_server):
+    base, inbox = inbox_server
+    assert inbox.is_dir()                                   # made on start
+    (inbox / "My post.md").write_text("# Hello\n")
+    (inbox / ".hidden").write_text("x")
+    (inbox / "empty.md").write_text("")
+    (inbox / "sub").mkdir()
+
+    assert json.loads(call(f"{base}/api/status")[1])["inbox"] == ["My post.md"]
+    status, body = call(f"{base}/api/inbox/My%20post.md")
+    assert status == 200 and body == b"# Hello\n"
+
+    assert call(f"{base}/api/inbox/My%20post.md", "DELETE")[0] == 200
+    assert not (inbox / "My post.md").exists()
+    assert (inbox / "Loaded" / "My post.md").read_text() == "# Hello\n"   # kept, not deleted
+    assert json.loads(call(f"{base}/api/status")[1])["inbox"] == []
+    assert call(f"{base}/api/inbox/My%20post.md")[0] == 404              # taken only once
+
+
+def test_inbox_names_cannot_reach_outside_the_folder(inbox_server, tmp_path):
+    base, inbox = inbox_server
+    (tmp_path / "secret.txt").write_text("no")
+    (inbox / "Loaded").mkdir()
+    (inbox / "Loaded" / "old.md").write_text("old")
+    for name in ("..%2Fsecret.txt", "%2E%2E%2Fsecret.txt", "Loaded%2Fold.md", "..", "missing.md"):
+        assert call(f"{base}/api/inbox/{name}")[0] == 404
+        assert call(f"{base}/api/inbox/{name}", "DELETE")[0] == 404
+    assert (tmp_path / "secret.txt").exists() and (inbox / "Loaded" / "old.md").exists()
+
+
+def test_inbox_waits_for_a_file_to_stop_changing(tmp_path, monkeypatch):
+    app = web.App(inbox=tmp_path / "in")
+    (tmp_path / "in" / "a.md").write_text("still being written")
+    assert app.inbox_files() == []                          # younger than INBOX_SETTLE
+    monkeypatch.setattr(web, "INBOX_SETTLE", 0)
+    assert app.inbox_files() == ["a.md"]
+
+
+def test_same_name_twice_keeps_both_in_loaded(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "INBOX_SETTLE", 0)
+    app = web.App(inbox=tmp_path / "in")
+    for text in ("one", "two"):
+        (tmp_path / "in" / "a.md").write_text(text)
+        assert app.inbox_done("a.md")
+    assert sorted(p.read_text() for p in (tmp_path / "in" / "Loaded").iterdir()) == ["one", "two"]
+
+
+def test_no_inbox_unless_asked_for(server):
+    base, _ = server
+    assert json.loads(call(f"{base}/api/status")[1])["inbox"] == []
+    assert call(f"{base}/api/inbox/a.md")[0] == 404
+
+
+def test_inbox_is_behind_the_window_secret(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "INBOX_SETTLE", 0)
+    app = web.App(token="s3cret", inbox=tmp_path / "in")
+    (tmp_path / "in" / "a.md").write_text("x")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (web.Handler,), {"app": app}))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        assert call(f"{base}/api/inbox/a.md")[0] == 403
+        assert call(f"{base}/api/inbox/a.md", "DELETE")[0] == 403
+        assert call(f"{base}/api/inbox/a.md", headers={"Cookie": "thermal=s3cret"})[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
