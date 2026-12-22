@@ -9,6 +9,7 @@ Listens on 127.0.0.1 only: anyone who can reach it can print.
 """
 from __future__ import annotations
 
+import errno
 import hmac
 import io
 import json
@@ -81,17 +82,32 @@ class Job:
     sheets: list = field(default_factory=list, repr=False)   # all sheets, in order
     keys: list = field(default_factory=list, repr=False)     # (file id, page index) per sheet
     density: int = 5
+    seen: float | None = None    # when the printer was last tried, if later than started
+    check_failed: bool = False   # paused on a failed check, not on a failed sheet
+    held: Job | None = field(default=None, repr=False)   # a check made between sheets: the job it interrupts
+
+    def paused(self) -> bool:
+        """Stopped between sheets, or on a failed one, with sheets still to print."""
+        return self.state in ("waiting", "error") and bool(self.sheets)
 
     def info(self) -> dict:
         return {"state": self.state, "page": self.page, "total": self.total,
                 "error": self.error, "started": self.started, "files": self.files,
                 "via": self.via, "phase": self.phase, "kind": self.kind,
-                "per_sheet": self.per_sheet,
+                "per_sheet": self.per_sheet, "held": self.held is not None,
+                "seen": self.seen or self.started, "check_failed": self.check_failed,
                 "remaining": self.total - self.page if self.sheets else 0,
                 # per-sheet jobs: which (file id, page index) is next, and which are done,
                 # so the preview can point at the right sheet after pages are skipped
                 "next": list(self.keys[self.page]) if self.sheets and self.page < len(self.keys) else None,
-                "printed": [list(k) for k in self.keys[:self.page]]}
+                "printed": [list(k) for k in self.keys[:self.page]],
+                # still to print: a page that was reloaded no longer has these files,
+                # and must be able to ask for them anyway
+                "left": [list(k) for k in self.keys[self.page:]] if self.sheets else []}
+
+
+class _Cancelled(Exception):
+    """The person cancelled the job while its pages were being sent."""
 
 
 class App:
@@ -143,6 +159,8 @@ class App:
         with self.lock:
             if self.job.state == "printing":
                 raise RuntimeError("a job is already printing")
+            if self.job.paused():     # replacing it would silently lose its sheets
+                raise RuntimeError("the last print still has sheets left: print or stop it first")
             if self.dry_run is not None:
                 via = "dry"           # written to a file: never Bluetooth, page progress works
             job = Job(state="printing", total=len(pages) * copies, started=time.time(),
@@ -159,13 +177,15 @@ class App:
             self.submit(lambda: self._run(job, pages, density, copies, media, via))
         return job
 
-    def next_sheet(self, keep: set | None = None) -> Job:
+    def next_sheet(self, keep: set | None = None, density: int | None = None,
+                   via: str | None = None) -> Job:
         """Print the next sheet of a per-sheet job: after the person loads it, or
         to try a sheet again after an error. keep: the (file id, page index)
-        pages still wanted; sheets not yet printed that aren't in it are dropped."""
+        pages still wanted; sheets not yet printed that aren't in it are dropped.
+        density, via: change them from this sheet on."""
         with self.lock:
             job = self.job
-            if job.state not in ("waiting", "error") or not job.sheets:
+            if not job.paused():
                 raise RuntimeError("no sheets are waiting to print")
             if keep is not None and job.keys:
                 left = [(s, k) for s, k in zip(job.sheets[job.page:], job.keys[job.page:])
@@ -176,7 +196,10 @@ class App:
                 if job.page >= job.total:
                     job.state, job.sheets = "done", []
                     return job
+            job.density = density or job.density
+            job.via = via if via in ("ble", "usb") else job.via
             job.state, job.error, job.phase = "printing", None, "sending"
+            job.check_failed = False
         self.submit(lambda: self._run_sheet(job))
         return job
 
@@ -184,17 +207,20 @@ class App:
         with self.lock:
             job = self.job
             job.cancel.set()
-            if job.state in ("waiting", "error") and job.sheets:
-                job.state, job.sheets = "cancelled", []
+            for j in (job, job.held):         # held: stopped while a check was running
+                if j is not None and j.paused():
+                    j.state, j.sheets = "cancelled", []
         return job
 
     def check_ble(self) -> Job:
-        """Connect over Bluetooth and send only ESC @ (reset): proves the link, uses no paper."""
+        """Connect over Bluetooth and send only ESC @ (reset): proves the link, uses no paper.
+        Between sheets, the paused job comes back when the check is over."""
         with self.lock:
             if self.job.state == "printing":
                 raise RuntimeError("a job is already printing")
             job = Job(state="printing", started=time.time(), files=["Bluetooth check"],
-                      via="ble", phase="connecting", kind="check")
+                      via="ble", phase="connecting", kind="check",
+                      held=self.job if self.job.paused() else None)
             self.job = job
         self.submit(lambda: self._check(job))
         return job
@@ -204,9 +230,19 @@ class App:
             with transport.open_port(ble="auto", ble_require_paper=False,
                                      ble_isolate=True) as port:
                 port.send(escpos.initialize())
-            job.state = "done"
+            state, error = "done", None
         except Exception as e:
-            job.state, job.error = "error", str(e).strip()
+            state, error = "error", str(e).strip()
+        with self.lock:
+            job.state, job.error = state, error
+            if job.held is not None:      # its result now says how the paused job stands
+                paused, job.held = job.held, None
+                paused.via = "ble"
+                paused.seen = time.time()
+                if paused.paused():       # else it was stopped meanwhile
+                    paused.state, paused.error = ("error", error) if error else ("waiting", None)
+                    paused.check_failed = bool(error)
+                self.job = paused
 
     def _run(self, job: Job, pages, density: int, copies: int, media: str, via: str):
         feed = 3 if spec.page_height_dots(media) is None else 0
@@ -222,8 +258,7 @@ class App:
                 port.send(escpos.initialize() + escpos.density(density))
                 for page in jobmod.sequence(pages, copies, media):
                     if job.cancel.is_set():
-                        job.state = "cancelled"
-                        return
+                        raise _Cancelled      # not return: that would send what's buffered
                     port.send(b"".join(escpos.raster_block(wb, h, data)
                                        for wb, h, data in raster.bands(page)))
                     if self.dry_run is not None:   # let the UI show progress
@@ -234,6 +269,8 @@ class App:
                 if ble is not None:
                     job.phase = "connecting"
             job.page, job.state = job.total, "done"
+        except _Cancelled:
+            job.state = "cancelled"
         except Exception as e:   # surfaced to the browser, not the console
             job.state, job.error = "error", str(e).strip()
 
@@ -254,9 +291,15 @@ class App:
                 port.send(escpos.feed(0) + escpos.cut("none"))
                 job.phase = "connecting"
         except Exception as e:   # the sheet stays next, so it can be tried again
-            job.state, job.error = "error", str(e).strip()
+            with self.lock:
+                job.error, job.seen = str(e).strip(), time.time()
+                if job.cancel.is_set():      # stopped while it printed: don't offer it again
+                    job.state, job.sheets = "cancelled", []
+                else:
+                    job.state = "error"
             return
         with self.lock:
+            job.seen = time.time()
             job.page += 1
             if job.page >= job.total:
                 job.state, job.sheets = "done", []
@@ -484,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                 req = _object(self._body())
                 density = _clamp(req.get("density"), 1, 8, 5)
                 job = self.app.start_job([testpage.build(density)], density, 1, "a4",
-                                         req.get("via", "usb"), ["Calibration page"])
+                                         _via(req), ["Calibration page"])
                 return self._json(job.info(), 202)
             if parts == ["api", "ble", "check"]:
                 return self._json(self.app.check_ble().info(), 202)
@@ -499,12 +542,17 @@ class Handler(BaseHTTPRequestHandler):
                 req = _object(self._body())
                 keep = None
                 if "files" in req:
-                    keep = {k for _, _, ks in _selection(self.app, req) for k in ks}
-                return self._json(self.app.next_sheet(keep).info(), 202)
+                    keep = _wanted(self.app.job, req["files"])
+                density = _clamp(req.get("density"), 1, 8, 0) or None
+                return self._json(self.app.next_sheet(keep, density, req.get("via")).info(), 202)
         except RuntimeError as e:
             return self._error(409, str(e))
         except ValueError as e:
             return self._error(400, str(e))
+        except ConnectionError:      # the page went away mid-request
+            raise
+        except Exception as e:       # e.g. a full disk: say so, rather than drop the connection
+            return self._error(500, _first_line(e))
         self._error(404, "not found")
 
     def do_DELETE(self):
@@ -529,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("nothing to print")
         job = self.app.start_job(pages, _clamp(req.get("density"), 1, 8, 5),
                                  _clamp(req.get("copies"), 1, 99, 1), media,
-                                 req.get("via", "usb"), names, keys)
+                                 _via(req), names, keys)
         self._json(job.info(), 202)
 
     def _static(self, name: str):
@@ -556,6 +604,24 @@ def _selection(app: App, req: dict):
             yield up, [up.pages[i] for i in idx], [(uid, i) for i in idx]
 
 
+def _wanted(job: Job, files) -> set:
+    """The (file id, page index) sheets a /api/job/next request still wants. Judged
+    against the job, not the uploads: its sheets are already rendered, whatever
+    has happened to the files since."""
+    if not isinstance(files, list):
+        raise ValueError("files must be a list")
+    keep = set()
+    for entry in files:
+        uid, which = (entry.get("id"), entry.get("pages")) if isinstance(entry, dict) else (entry, None)
+        keep.update(tuple(k) for k in job.keys
+                    if k[0] == uid and (which is None or (isinstance(which, list) and k[1] in which)))
+    return keep
+
+
+def _via(req: dict) -> str:
+    return "ble" if req.get("via") == "ble" else "usb"
+
+
 def _object(body: bytes) -> dict:
     """A JSON request body that must be an object; anything else is a 400."""
     obj = json.loads(body or b"{}")
@@ -567,7 +633,7 @@ def _object(body: bytes) -> dict:
 def _clamp(v, lo: int, hi: int, default: int) -> int:
     try:
         return max(lo, min(hi, int(v)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -584,7 +650,7 @@ def serve(port: int = 8632, open_browser: bool = True, dry_run: Path | None = No
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     except OSError as e:
-        if e.errno != 48:   # EADDRINUSE on macOS
+        if e.errno != errno.EADDRINUSE:
             raise
         print(f"Port {port} is in use: is `phomemo ui` already running in another window?\n"
               f"Stop it with Ctrl-C there, or pick another port: phomemo ui --port {port + 1}",

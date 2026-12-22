@@ -54,6 +54,9 @@ loses the rest. On A4 or Letter, `phomemo print` therefore sends each sheet as
 its own job and asks you in the terminal to load the next one (Enter prints
 it, `q` stops). Continuous paper and `--dry-run` still go as one job.
 
+PDF pages slightly taller than your paper (A4 on Letter, Legal on A4) are shrunk
+to fit one sheet. Much taller ones, like long receipts, continue onto the next.
+
 To check a print without using paper:
 
 ```bash
@@ -80,6 +83,9 @@ printer. It only listens on this Mac, and only answers to `127.0.0.1` or
   the screen waits with **Print sheet N** (also ⌘P) until you've loaded the
   next; the preview outlines the next sheet. Pages you skip mid-run are
   dropped, and a failed sheet can be tried again without reprinting the others.
+  You can check the printer, change density or switch between Bluetooth and USB
+  between sheets; the other settings wait until the print finishes or you press
+  **Stop**.
 
 ### As a Mac app: Thermal
 

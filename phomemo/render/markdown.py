@@ -55,13 +55,22 @@ def markdown_to_html(text: str) -> str:
     return _MD.render(text)
 
 
+def _keep_spaces(line: str) -> str:
+    """Non-breaking spaces for all but the last of each run, so a line can still
+    wrap there: text glued to a deep indent would run off the page's edge."""
+    line = re.sub(r" {2,}", lambda m: "\u00a0" * (len(m.group()) - 1) + " ", line)
+    return "\u00a0" + line[1:] if line.startswith(" ") else line
+
+
 def text_to_html(text: str, monospace: bool = False) -> str:
-    """Plain text: keep line breaks, blank lines become paragraph gaps."""
-    style = ' style="font-family: monospace"' if monospace else ""
+    """Plain text: keep line breaks, indentation and runs of spaces (HTML would
+    collapse them); blank lines become paragraph gaps."""
+    # bold for the same reason as code: regular Courier prints too faint
+    style = ' style="font-family: monospace; font-weight: bold"' if monospace else ""
     paras = text.replace("\r\n", "\n").split("\n\n")
     out = []
     for para in paras:
-        lines = [html.escape(line) for line in para.split("\n")]
+        lines = [_keep_spaces(html.escape(line.expandtabs(8))) for line in para.split("\n")]
         out.append(f"<p{style}>" + "<br/>".join(lines) + "</p>")
     return "\n".join(out)
 
@@ -77,7 +86,8 @@ def csv_to_html(text: str) -> str:
     try:
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error:
-        dialect = csv.excel
+        dialect = type("Plain", (csv.excel,), {})
+    dialect.doublequote = True       # sniffed from the first 4 KB only, so "" further down is missed
     rows = [r for r in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in r)]
     if not rows:
         return "<p>(empty file)</p>"
@@ -125,7 +135,10 @@ def _frame(page: str, margin_mm: float, landscape: bool):
     pt = 72 / 25.4
     rect = fitz.Rect(0, 0, w_mm * pt, h_mm * pt)
     m = margin_mm * pt
-    return rect, rect + (m, m, -m, -m)
+    where = rect + (m, m, -m, -m)
+    if where.x1 - where.x0 < 20 * pt or where.y1 - where.y0 < 20 * pt:   # layout would never finish
+        raise ValueError(f"a {margin_mm:g} mm margin leaves no room to print")
+    return rect, where
 
 
 def _table_fits(body_html: str, page: str, margin_mm: float, font_size: float,
@@ -146,10 +159,19 @@ def html_to_pdf(body_html: str, page: str = "a4", margin_mm: float = 12.0,
     story = fitz.Story(html=body_html, user_css=CSS.format(size=font_size))
     buf = io.BytesIO()
     writer = fitz.DocumentWriter(buf)
-    more = True
+    more, stuck, pages = True, 0, 0
+    most = 20 + len(body_html) // (10 if font_size <= 20 else 1)
     while more:
         device = writer.begin_page(rect)
-        more, _ = story.place(where)
+        more, filled = story.place(where)
+        # Something that can't fit on any page is offered again on every page. Newer
+        # PyMuPDF reports an empty area for it. Older versions (all Python 3.9 gets)
+        # don't, and do this for a table row taller than the page, so also stop at
+        # far more pages than this much text could fill.
+        pages += 1
+        stuck = stuck + 1 if fitz.Rect(filled).is_empty else 0
+        if more and (stuck > 2 or pages > most):
+            raise ValueError("something in it, such as a table row, is too large to fit on one page")
         story.draw(device)
         writer.end_page()
     writer.close()

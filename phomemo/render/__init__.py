@@ -7,6 +7,8 @@ dither: documents get a hard threshold, photos get error diffusion.
 from __future__ import annotations
 
 import mimetypes
+import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,21 +53,49 @@ class RenderOptions:
 def _sniff(path: str) -> str | None:
     """Identify a file by its first bytes; IPP jobs can arrive untyped."""
     try:
-        head = Path(path).read_bytes()[:16]
+        with open(path, "rb") as f:
+            head = f.read(512)
     except OSError:
         return None
     if head.startswith(b"%PDF"):
         return "pdf"
     if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM")) or head[8:12] == b"WEBP":
         return "image"
+    if b"\0" in head:
+        return None
     try:
         head.decode("utf-8")
-        return "text"
-    except UnicodeDecodeError:
-        return None
+    except UnicodeDecodeError as e:
+        if e.reason != "unexpected end of data":     # only a character cut in half is fine
+            return None
+    return "text"
+
+
+def _read_text(path: str) -> str:
+    """A text file in whatever encoding it's in: UTF-8, UTF-16 with a byte-order
+    mark, or else Windows-1252, which older Excel exports use (a UTF-8 reading
+    turns their pound and euro signs into question marks)."""
+    if path == "-":
+        return sys.stdin.read()
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # A few bad bytes in a UTF-8 file (a log cut mid-character) aren't a
+            # reason to misread the rest of it.
+            text = raw.decode("utf-8-sig", errors="replace")
+            bad = text.count("\ufffd")
+            if sum(ord(c) > 127 for c in text) - bad <= bad:
+                text = raw.decode("cp1252", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def detect_kind(path: str, content_type: str | None = None) -> str:
+    if path == "-":
+        return "text"
     ext = Path(path).suffix.lower()
     if ext in _EXT:
         return _EXT[ext]
@@ -80,19 +110,25 @@ def detect_kind(path: str, content_type: str | None = None) -> str:
                      "pass --type pdf|markdown|text|image")
 
 
+# PyMuPDF isn't thread-safe and its anti-aliasing setting is process-wide, while
+# the web server handles each request on its own thread.
+MUPDF_LOCK = threading.RLock()
+
+
 def _grey_pages(path: str, kind: str, opts: RenderOptions) -> list[tuple[Image.Image, list]]:
     """(grey page, image boxes) pairs. Boxes are only known for PDFs."""
     page_h = spec.page_height_dots(opts.media)
+    if path == "-" and kind in ("pdf", "image"):
+        raise ValueError(f"can't read {kind} from standard input; give a file name")
     if kind == "pdf":
-        return list(pdf.pdf_pages(path, antialias=opts.antialias))
+        return list(pdf.pdf_pages(path, antialias=opts.antialias, sheet_height=page_h))
     if kind == "csv":
-        text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+        text = _read_text(path)
         doc = markdown.csv_to_pdf(text, page=opts.media, margin_mm=opts.margin_mm,
                                   font_size=opts.font_size)
         return [(g, []) for g, _ in pdf.pdf_pages(doc)]
     if kind in ("markdown", "text"):
-        text = Path(path).read_text(encoding="utf-8", errors="replace") if path != "-" \
-            else __import__("sys").stdin.read()
+        text = _read_text(path)
         body = markdown.markdown_to_html(text) if kind == "markdown" \
             else markdown.text_to_html(text, monospace=opts.monospace)
         doc = markdown.html_to_pdf(body, page=opts.media, margin_mm=opts.margin_mm,
@@ -128,7 +164,9 @@ def render(path: str, opts: RenderOptions | None = None, kind: str | None = None
     dither = opts.dither or DEFAULT_DITHER[kind]
     page_h = spec.page_height_dots(opts.media)
     out: list[Image.Image] = []
-    for grey, boxes in _grey_pages(path, kind, opts):
+    with MUPDF_LOCK:
+        grey_pages = _grey_pages(path, kind, opts)
+    for grey, boxes in grey_pages:
         if dither == "hybrid":
             img1 = raster.hybrid(grey, boxes, opts.threshold, gamma=opts.gamma)
         else:

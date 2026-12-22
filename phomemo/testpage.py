@@ -93,7 +93,7 @@ def build(density: int = 5) -> Image.Image:
 
 
 def _type_samples(width: int) -> Image.Image:
-    from .render import markdown as md, pdf
+    from .render import MUPDF_LOCK, markdown as md, pdf
 
     sample = "The quick brown fox jumps over the lazy dog 0123456789"
     rows = [f'<p style="font-size:{pt}pt;margin:0 0 3pt 0">{pt}pt&#160;&#160;{sample}</p>'
@@ -102,7 +102,8 @@ def _type_samples(width: int) -> Image.Image:
                 f'11pt bold&#160;&#160;{sample}</p>')
     rows.append('<p style="font-size:10pt;font-family:monospace;font-weight:bold;margin:0">'
                 '10pt mono bold&#160;&#160;def hello(): return 42</p>')
-    grey, _ = next(pdf.pdf_pages(md.html_to_pdf("".join(rows), margin_mm=0)))
+    with MUPDF_LOCK:
+        [(grey, _)] = pdf.pdf_pages(md.html_to_pdf("".join(rows), margin_mm=0))
     img1 = raster.to_1bit(grey, "threshold")
     from PIL import ImageOps
     bbox = ImageOps.invert(img1.convert("L")).getbbox()

@@ -441,6 +441,9 @@ async def send(data: bytes, target: str | None = None, rate: int = DEFAULT_RATE,
 
 async def _send_once(data: bytes, dev, name, rate: int, eject: bool, require_paper: bool,
                      progress: dict) -> None:
+    # What the last job heard about paper says nothing about this sheet (the CLI
+    # sends several jobs from one process).
+    printer_state["paper"] = printer_state["paper_at"] = None
     print(f"Connecting to {name or dev.address}...", file=sys.stderr, flush=True)
     client, how = await connect(dev)
     print(f"  connected ({how})", file=sys.stderr, flush=True)

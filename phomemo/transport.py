@@ -96,6 +96,9 @@ def open_port(device: str | None = None, baud: int = spec.BAUD,
                        eject=ble_eject, require_paper=ble_require_paper, isolate=ble_isolate)
         try:
             yield port
+        except BaseException:    # nothing has gone out yet: don't send half a job
+            port.buffer.clear()
+            raise
         finally:
             port.close()
         return

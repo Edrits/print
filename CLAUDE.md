@@ -53,8 +53,9 @@ Measured on hardware. Read the comments in `ble.py` and `job.py` before changing
 - **Design:** follow the **Thermal** design system (`static/thermal.css`, `tp-` classes; app-only additions go in `app.css`). Neutral ink on paper, and the one accent `--heat` is reserved for print actions and progress. Panels are flat. Use sentence case, no emoji, and mono numbers with units.
 - **Server:** stdlib only, and it binds 127.0.0.1. Requests must carry a local `Host` (DNS-rebinding guard), and writes must be same-origin. In Thermal.app (`App(token=…)`) every request also needs the `thermal` cookie, which the window gets from its first load of `/?key=…`. Uploads live in memory and a temp dir; a page left open re-uploads after a server restart (the `instance` id changes).
 - **Native window:** `draw()` uses `requestAnimationFrame`, which WebKit pauses while the window is hidden. To check the window from a script, call `window.show()` first. pywebview's `evaluate_js` doesn't wait for promises, so use synchronous JS.
+- **Paused jobs:** a per-sheet job stopped between sheets or on a failed one (`Job.paused()`) can't be replaced: `start_job` refuses, and a Bluetooth check holds it (`Job.held`) and puts it back. The page disables settings that wouldn't apply to it (`locked()`).
 - **Page rendering:** `app.js` redraws regions only when their markup changes (`region()`), so polling never steals focus. Keep that pattern.
-- **Print requests:** `/api/print` takes `files: [id | {id, pages: [index…]}]`. `/api/job/next` takes the same `files`, so pages skipped mid-run are dropped. `Job.info()` reports `next` and `printed` as `[file id, page index]` pairs for the preview highlight.
+- **Print requests:** `/api/print` takes `files: [id | {id, pages: [index…]}]`. `/api/job/next` takes the same `files`, so pages skipped mid-run are dropped, plus optional `density` and `via`. The page builds that list from the job's `left`, dropping only what was skipped or removed, because a reloaded page no longer knows the files. `Job.info()` reports `next` and `printed` as `[file id, page index]` pairs for the preview highlight.
 
 ## Working on this machine
 

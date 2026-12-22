@@ -11,6 +11,10 @@ def load(path: str) -> Image.Image:
     img = ImageOps.exif_transpose(img)   # honour phone camera orientation
     if getattr(img, "n_frames", 1) > 1:
         img.seek(0)                      # animated GIF/WebP: first frame
+    if img.mode.startswith("I"):         # 16-bit: Pillow's own conversion clips it to white
+        deep = img.mode != "I" or img.getextrema()[1] > 255
+        img = img.convert("I")
+        img = (img.point(lambda v: v * (1 / 257)) if deep else img).convert("L")
     return img
 
 

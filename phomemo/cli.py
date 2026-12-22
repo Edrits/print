@@ -57,14 +57,26 @@ def _opts(a: argparse.Namespace) -> render.RenderOptions:
 
 def _render_all(a: argparse.Namespace) -> list[tuple[str, list]]:
     opts = _opts(a)
-    return [(f, render.render(f, opts, kind=a.kind)) for f in a.files]
+    out = []
+    for f in a.files:
+        if f != "-" and not Path(f).exists():
+            raise ValueError(f"no such file: {f}")
+        try:
+            out.append((f, render.render(f, opts, kind=a.kind)))
+        except (RuntimeError, OSError) as e:      # PyMuPDF's and Pillow's "can't open this"
+            raise ValueError(f"couldn't open {f}; it may be damaged ({e})") from e
+    return out
 
 
 def _save_previews(rendered, out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
+    paths, used = [], set()
     for src, pages in rendered:
         stem = "stdin" if src == "-" else Path(src).stem
+        name = Path(src).name
+        options = [stem, name] + [f"{name}-{n}" for n in range(2, len(rendered) + 2)]
+        stem = next(s for s in options if s not in used)      # a.md and a.txt: keep both
+        used.add(stem)
         for i, page in enumerate(pages, 1):
             p = out_dir / f"{stem}-p{i:02d}.png"
             page.save(p)
@@ -87,11 +99,13 @@ def _ask_next_sheet(n: int, total: int) -> bool | None:
     None if there's no terminal to ask on. Uses /dev/tty, not stdin, which
     may be the text being printed."""
     try:
-        with open("/dev/tty", "r+") as tty:
+        # Opened twice: "r+" needs a seekable file, and a terminal isn't one.
+        with open("/dev/tty") as tty_in, open("/dev/tty", "w") as tty:
             tty.write(f"Load sheet {n} of {total} (the light turns green), "
                       "then press Enter. q stops: ")
             tty.flush()
-            return tty.readline().strip().lower() not in ("q", "quit")
+            answer = tty_in.readline()       # "" is Ctrl-D
+            return bool(answer) and answer.strip().lower() not in ("q", "quit")
     except OSError:
         return None
 
@@ -110,9 +124,10 @@ def cmd_print(a: argparse.Namespace) -> int:
     # sheets each one is its own job, sent once the person has loaded it.
     sheets = job.one_per_sheet(pages, a.copies)
     if a.dry_run is None and spec.page_height_dots(a.media) is not None and len(sheets) > 1:
-        if _ask_next_sheet(1, len(sheets)) is not None:
+        first = _ask_next_sheet(1, len(sheets))
+        if first is not None:
             for n, sheet in enumerate(sheets, 1):
-                if n > 1 and not _ask_next_sheet(n, len(sheets)):
+                if not (first if n == 1 else _ask_next_sheet(n, len(sheets))):
                     print(f"Stopped after {n - 1} of {len(sheets)} sheets.", file=sys.stderr)
                     return 0
                 data = job.build([sheet], opts, media=a.media)
@@ -139,6 +154,8 @@ def cmd_preview(a: argparse.Namespace) -> int:
 
 
 def cmd_test(a: argparse.Namespace) -> int:
+    if a.preview_only and not a.preview:
+        raise ValueError("--preview-only needs --preview PNG")
     if a.dry_run is None and not a.device and not a.preview_only and a.ble is None:
         a.device = transport.autodetect()
     page = testpage.build(a.density)
@@ -294,9 +311,17 @@ def main(argv: list[str] | None = None) -> int:
     except transport.PrinterNotFound as e:
         print(e, file=sys.stderr)
         return 2
-    except (ValueError, FileNotFoundError, ConnectionError) as e:
+    except (ValueError, OSError) as e:       # OSError: also a USB cable pulled mid-print
         print(f"error: {e}", file=sys.stderr)
         return 2
+    except ModuleNotFoundError as e:
+        if e.name != "bleak":
+            raise
+        print('error: Bluetooth needs bleak: ./.venv/bin/pip install -e ".[ble]"', file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

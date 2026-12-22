@@ -72,9 +72,10 @@ def main(device: str | None = None) -> int:
         width=1320, height=860, min_size=(880, 600), background_color=PAPER)
 
     def closing(window):
-        # Ask only while a job is running or waiting for the next sheet:
-        # quitting drops it.
-        window.confirm_close = app.job.state in ("printing", "waiting")
+        # Ask only while a job is running, or stopped partway through its
+        # sheets: quitting drops it.
+        job = app.job
+        window.confirm_close = job.state in ("printing", "waiting") or (job.paused() and job.page > 0)
     window.events.closing += closing
     window.events.loaded += lambda: print("Thermal: page loaded", file=sys.stderr, flush=True)
 

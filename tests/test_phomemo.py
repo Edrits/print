@@ -345,3 +345,162 @@ def test_cli_without_a_terminal_sends_one_job(monkeypatch, tmp_path):
 def test_cli_dry_run_and_continuous_are_one_job(monkeypatch, tmp_path):
     assert len(_cli_print(monkeypatch, tmp_path, [], dry=True)[0]) == 1
     assert len(_cli_print(monkeypatch, tmp_path, [], media="continuous")[0]) == 1
+
+
+def test_cli_q_at_the_first_prompt_prints_nothing(monkeypatch, tmp_path):
+    sent, asked = _cli_print(monkeypatch, tmp_path, [False])
+    assert sent == [] and asked == [1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+@pytest.mark.parametrize("typed,answer", [("\\n", True), ("q\\n", False), ("\\x04", False)])
+def test_cli_really_asks_on_a_terminal(typed, answer):
+    """On an actual terminal: opening /dev/tty "r+" fails, which looked like
+    having no terminal, so every sheet went out as one job."""
+    script = f"""if 1:
+        import os, pty, sys, time
+        pid, fd = pty.fork()
+        if pid == 0:
+            from phomemo import cli
+            print("ANSWER", cli._ask_next_sheet(1, 2), flush=True)
+            os._exit(0)
+        out = b""
+        while b"q stops" not in out:
+            out += os.read(fd, 1000)
+        os.write(fd, b"{typed}")
+        try:
+            while b"ANSWER" not in out or not out.endswith(b"\\n"):
+                out += os.read(fd, 1000)
+        except OSError:
+            pass
+        sys.stdout.write(out.decode())"""
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", script], capture_output=True,
+                       text=True, timeout=30)
+    assert f"ANSWER {answer}" in r.stdout, r.stdout + r.stderr
+
+
+# -- CLI: mistakes get a message, not a traceback ---------------------------------
+
+@pytest.mark.parametrize("name,content", [("gone.pdf", None), ("bad.pdf", "junk"), ("bad.png", "junk")])
+def test_cli_unreadable_files(tmp_path, capsys, name, content):
+    from phomemo import cli
+    if content:
+        (tmp_path / name).write_text(content)
+    assert cli.main(["print", str(tmp_path / name), "--dry-run"]) == 2
+    assert name in capsys.readouterr().err
+
+
+def test_cli_preview_only_never_prints(monkeypatch):
+    from phomemo import cli
+    monkeypatch.setattr(cli, "_send", lambda *a: pytest.fail("printed"))
+    assert cli.main(["test", "--preview-only"]) == 2
+
+
+def test_cli_previews_of_same_named_files_are_all_kept(tmp_path):
+    from phomemo import cli
+    for n in ("a.md", "a.txt"):
+        (tmp_path / n).write_text(n)
+    assert cli.main(["preview", str(tmp_path / "a.md"), str(tmp_path / "a.txt"),
+                     "-o", str(tmp_path / "out")]) == 0
+    assert len(list((tmp_path / "out").iterdir())) == 2
+
+
+def test_stdin_is_text_unless_told_otherwise(monkeypatch):
+    import io
+    monkeypatch.setattr(sys, "stdin", io.StringIO("a,b\n1,2\n"))
+    assert render.detect_kind("-") == "text" and render.render("-", kind="csv")
+    with pytest.raises(ValueError, match="standard input"):
+        render.render("-", kind="pdf")
+
+
+# -- rendering --------------------------------------------------------------------
+
+def _pdf(path, width, height, pages=1, rotation=0, image=None):
+    import fitz
+    doc = fitz.open()
+    for _ in range(pages):
+        page = doc.new_page(width=width, height=height)
+        page.insert_text((50, height - 20), "last line")
+        if image:
+            page.insert_image(fitz.Rect(50, 50, 250, 250), stream=image)
+        page.set_rotation(rotation)
+    doc.save(path)
+    return str(path)
+
+
+def test_slightly_tall_pdf_pages_shrink_onto_the_sheet(tmp_path):
+    letter = render.RenderOptions(media="letter")
+    a4 = render.render(_pdf(tmp_path / "a4.pdf", 595, 842, pages=3), letter)
+    assert len(a4) == 3 and {p.size for p in a4} == {(1664, spec.page_height_dots("letter"))}
+    assert raster.trim_bottom(a4[0]).height > 2100                # the last line is on it
+    assert len(render.render(_pdf(tmp_path / "legal.pdf", 612, 1008))) == 1
+    assert len(render.render(_pdf(tmp_path / "receipt.pdf", 200, 1000))) > 1   # readable, not shrunk
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_photo_boxes_follow_page_rotation(tmp_path, rotation):
+    import io
+    from phomemo.render import pdf
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), (0, 0, 0)).save(buf, "PNG")
+    path = _pdf(tmp_path / "r.pdf", 600, 800, rotation=rotation, image=buf.getvalue())
+    [(grey, [(x0, y0, x1, y1)])] = pdf.pdf_pages(path)
+    inside = grey.crop((x0 + 3, y0 + 3, x1 - 3, y1 - 3))
+    assert inside.getextrema() == (0, 0) and x1 - x0 > 200
+
+
+def test_16_bit_images_keep_their_greys(tmp_path):
+    deep = Image.new("I;16", (300, 200))
+    deep.putdata([x * 65535 // 299 for _ in range(200) for x in range(300)])
+    deep.save(tmp_path / "deep.png")
+    from phomemo.render import images
+    grey = images.load(str(tmp_path / "deep.png"))
+    assert grey.mode == "L" and [grey.getpixel((x, 5)) for x in (0, 299)] == [0, 255]
+    assert 120 < grey.getpixel((150, 5)) < 135
+
+
+def test_plain_text_keeps_indentation_and_columns():
+    from phomemo.render import markdown as md
+    out = md.text_to_html("name    qty\n\tx <b>")
+    assert "name\u00a0\u00a0\u00a0 qty" in out and "\u00a0" * 7 + " x &lt;b&gt;" in out
+
+
+def test_text_encodings(tmp_path):
+    for enc in ("utf-8", "utf-8-sig", "utf-16", "cp1252"):
+        (tmp_path / "f").write_bytes("tea,£3\r\ncafé".encode(enc))
+        assert render._read_text(str(tmp_path / "f")) == "tea,£3\ncafé", enc
+
+
+def test_sniffing_text_cut_mid_character(tmp_path):
+    (tmp_path / "f").write_text("a" * 511 + "é and more", encoding="utf-8")
+    assert render.detect_kind(str(tmp_path / "f")) == "text"
+
+
+def test_csv_doubled_quotes_far_down():
+    from phomemo.render import markdown as md
+    text = "a,b\n" + '"x, y",1\n' * 600 + '"say ""hi"", ok",2\n'
+    assert "<td>say &quot;hi&quot;, ok</td>" in md.csv_to_html(text)
+
+
+def test_layout_that_cannot_fit_is_an_error_not_a_hang():
+    from phomemo.render import markdown as md
+    with pytest.raises(ValueError, match="margin"):
+        md.html_to_pdf("<p>hi</p>", margin_mm=150)
+    with pytest.raises(ValueError, match="too large"):
+        md.html_to_pdf("<p>hi</p>", font_size=3000)
+
+
+def test_a_bad_byte_does_not_garble_a_utf8_file(tmp_path):
+    (tmp_path / "f").write_bytes("Café – naïve “quotes” £3\n".encode() * 3 + b"cut \xc3")
+    text = render._read_text(str(tmp_path / "f"))
+    assert text.startswith("Café – naïve “quotes” £3\n") and text.endswith("cut \ufffd")
+
+
+@pytest.mark.parametrize("mono", [True, False])
+@pytest.mark.parametrize("indent", [" " * 72, " " * 200, "\t" * 12])
+def test_deeply_indented_text_is_never_lost(indent, mono):
+    import fitz
+    from phomemo.render import markdown as md
+    page = fitz.open("pdf", md.html_to_pdf(md.text_to_html(indent + "Signature of tenant", mono)))[0]
+    words = {w[4]: w[2] for w in page.get_text("words")}
+    assert {"Signature", "of", "tenant"} <= set(words) and max(words.values()) <= page.rect.width - 30

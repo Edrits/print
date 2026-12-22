@@ -366,3 +366,91 @@ def test_window_secret_gates_every_request(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# --- sheets are never lost between prints ----------------------------------------
+
+def test_a_new_job_cannot_replace_one_with_sheets_left(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch)
+    job = app.start_job([page, page], 5, 1, "a4", "ble", ["x.pdf"])
+    with pytest.raises(RuntimeError, match="sheets left"):
+        app.start_job([page], 5, 1, "a4", "ble", ["Calibration page"])
+    assert app.job is job and job.info()["remaining"] == 1
+    app.cancel()
+    assert app.start_job([page], 5, 1, "a4", "ble", ["y.pdf"]).state == "done"   # stopped: free again
+
+
+def test_checking_the_printer_between_sheets_keeps_the_job(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch, fail_on=[2])
+    job = app.start_job([page, page], 5, 1, "a4", "ble", ["x.pdf"])
+    app.check_ble()                                       # the check fails: the job says why
+    assert app.job is job and job.state == "error" and job.error == "No paper"
+    app.check_ble()                                       # and this one succeeds
+    assert app.job is job and job.state == "waiting" and job.error is None
+    assert job.page == 1 and job.info()["remaining"] == 1
+    app.next_sheet()
+    assert job.state == "done" and job.page == 2
+
+
+def test_next_sheet_can_change_density_and_connection(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch)
+    monkeypatch.setattr(web.transport, "autodetect", lambda: "/dev/fake")
+    app.start_job([page, page], 5, 1, "a4", "ble", ["x.pdf"])
+    app.next_sheet(density=8, via="usb")
+    assert "ble" not in sent[1][0] and web.escpos.density(8) in sent[1][1]
+
+
+def test_next_request_is_judged_by_the_job_not_the_uploads(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch)
+    keys = [("f", 0), ("f", 1), ("g", 0)]                 # neither file is in app.uploads
+    job = app.start_job([page] * 3, 5, 1, "a4", "ble", ["x.pdf"], keys)
+    assert job.info()["left"] == [["f", 1], ["g", 0]]
+    assert web._wanted(job, [{"id": "f", "pages": [1]}, "g"]) == {("f", 1), ("g", 0)}
+    assert web._wanted(job, []) == set()
+    with pytest.raises(ValueError):
+        web._wanted(job, "f")
+
+
+def test_cancelled_bluetooth_job_sends_nothing(monkeypatch):
+    from phomemo import ble
+    from PIL import Image
+    went = []
+    monkeypatch.setattr(ble, "run_isolated", lambda *a: went.append(a))
+    app = web.App()
+    app.submit = lambda fn: (app.job.cancel.set(), fn())
+    job = app.start_job([Image.new("1", (1664, 100), 0)], 5, 1, "continuous", "ble", ["x"])
+    assert job.state == "cancelled" and went == []
+
+
+def test_unexpected_failure_is_a_500_with_a_reason(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(web.App, "add", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    status, body = call(f"{base}/api/files", "POST", b"x")
+    assert status == 500 and "disk full" in json.loads(body)["error"]
+
+
+def test_stop_while_a_sheet_fails_is_final(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch, fail_on=[2])
+    job = app.start_job([page] * 3, 5, 1, "a4", "ble", ["x.pdf"])
+    app.submit = lambda fn: (app.cancel(), fn())          # Stop lands mid-sheet
+    app.next_sheet()
+    assert job.state == "cancelled" and not job.paused() and job.error == "No paper"
+
+
+def test_stop_during_a_check_stops_the_paused_job(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch)
+    job = app.start_job([page, page], 5, 1, "a4", "ble", ["x.pdf"])
+    app.submit = lambda fn: (app.cancel(), fn())
+    app.check_ble()
+    assert app.job is job and job.state == "cancelled" and job.info()["remaining"] == 0
+
+
+def test_a_failed_check_is_not_reported_as_a_failed_sheet(monkeypatch):
+    app, sent, page = _sheet_app(monkeypatch, fail_on=[2])
+    job = app.start_job([page, page], 5, 1, "a4", "ble", ["x.pdf"])
+    job.started -= 2400
+    app.check_ble()
+    info = job.info()
+    assert info["check_failed"] and info["seen"] > info["started"] + 2000
+    app.next_sheet()
+    assert job.state == "done" and not job.info()["check_failed"]
